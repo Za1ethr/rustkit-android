@@ -97,6 +97,19 @@ pub fn rustc_bin() -> String {
     "rustc".to_string()
 }
 
+pub fn cargo_bin() -> String {
+    if let Ok(c) = std::env::var("CARGO") {
+        return c;
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let p = std::path::PathBuf::from(home).join(".cargo/bin/cargo");
+        if p.exists() {
+            return p.display().to_string();
+        }
+    }
+    "cargo".to_string()
+}
+
 pub fn compile(source: &Path, bin: &Path) -> Result<()> {
     fs::create_dir_all(paths::cache_dir())?;
     let rustc = rustc_bin();

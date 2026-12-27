@@ -38,7 +38,7 @@ pub fn doctor() -> Result<i32> {
         "arch": std::env::consts::ARCH,
         "android": is_android(),
         "rustc": cmd_output(&crate::script::rustc_bin(), &["--version"]),
-        "cargo": cmd_output("cargo", &["--version"]),
+        "cargo": cmd_output(&crate::script::cargo_bin(), &["--version"]),
         "home": paths::home().display().to_string(),
         "scripts_dir": paths::scripts_dir().display().to_string(),
         "manifest": paths::manifest_path().display().to_string(),
@@ -300,7 +300,11 @@ pub fn fs_find(path: &Path, pattern: &str) -> Result<i32> {
 }
 
 fn dir_size(path: &Path) -> Result<(u64, u64)> {
-    let meta = fs::metadata(path)?;
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        // Do not follow symlinks: a loop would fail or inflate the total.
+        return Ok((0, 0));
+    }
     if meta.is_file() {
         return Ok((meta.len(), 1));
     }
@@ -326,29 +330,38 @@ pub fn port_check(target: &str, timeout_ms: u64) -> Result<i32> {
         .rsplit_once(':')
         .ok_or_else(|| anyhow!("expected host:port, got {}", target))?;
     let port: u16 = port.parse().context("invalid port")?;
-    let addr = (host, port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| anyhow!("cannot resolve {}", host))?;
+    let addrs: Vec<_> = (host, port).to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(anyhow!("cannot resolve {}", host));
+    }
     let start = Instant::now();
     let timeout = Duration::from_millis(timeout_ms.max(1));
-    match TcpStream::connect_timeout(&addr, timeout) {
-        Ok(_) => {
-            print_json(&json!({
-                "target": target, "open": true,
-                "elapsed_ms": start.elapsed().as_millis() as u64
-            }))?;
-            Ok(0)
+    let mut last_err = None;
+    for addr in &addrs {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            break;
         }
-        Err(e) => {
-            print_json(&json!({
-                "target": target, "open": false,
-                "elapsed_ms": start.elapsed().as_millis() as u64,
-                "error": e.to_string()
-            }))?;
-            Ok(1)
+        match TcpStream::connect_timeout(addr, remaining) {
+            Ok(_) => {
+                print_json(&json!({
+                    "target": target, "open": true,
+                    "elapsed_ms": start.elapsed().as_millis() as u64
+                }))?;
+                return Ok(0);
+            }
+            Err(e) => last_err = Some(e),
         }
     }
+    let error = last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "connect timed out".to_string());
+    print_json(&json!({
+        "target": target, "open": false,
+        "elapsed_ms": start.elapsed().as_millis() as u64,
+        "error": error
+    }))?;
+    Ok(1)
 }
 
 fn proc_meminfo(key: &str) -> Option<u64> {
@@ -432,5 +445,17 @@ mod tests {
     fn iso_format() {
         assert_eq!(iso8601(0), "1970-01-01T00:00:00Z");
         assert_eq!(iso8601(1700000000), "2023-11-14T22:13:20Z");
+    }
+
+    #[test]
+    fn dir_size_skips_symlinks() {
+        let dir = std::env::temp_dir().join(format!("rustkit-size-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.txt"), "hello").unwrap();
+        std::os::unix::fs::symlink(&dir, dir.join("loop")).unwrap();
+        let (bytes, files) = dir_size(&dir).unwrap();
+        assert_eq!((bytes, files), (5, 1));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
